@@ -5,7 +5,12 @@ the markup, and the handful of mistakes that have been made before and would be
 invisible until someone hit them in the real app.
 """
 
+import json
 import re
+import shutil
+import subprocess
+
+import pytest
 
 import db
 from conftest import ROOT
@@ -598,3 +603,51 @@ def test_a_failed_completion_says_so():
     body = APP_JS[APP_JS.index("async function completeTask("):]
     body = body[:body.index("\n}\n")]
     assert "catch (err)" in body and "toast(err.message)" in body
+
+
+def function(name):
+    """The source of one top-level function."""
+    start = re.search(rf"^(async )?function {name}\(", APP_JS, re.MULTILINE).start()
+    return APP_JS[start:APP_JS.index("\n}\n", start) + 3]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node to run the page's own code")
+def test_only_the_start_of_a_weekday_is_a_weekday():
+    """`fix ~satellite` was filed for Saturday, without the word."""
+    weekdays = re.search(r"^const WEEKDAYS = .*;$", APP_JS, re.MULTILINE).group(0)
+    script = "\n".join([
+        weekdays, function("localDate"), function("shiftDays"), function("parseDue"),
+        # 2027-01-06 is a Wednesday.
+        "const out = {}; for (const w of JSON.parse(process.argv[1])) "
+        "out[w] = parseDue(w, '2027-01-06') ?? null;",
+        "console.log(JSON.stringify(out));",
+    ])
+    dates = {"f": "2027-01-08", "fri": "2027-01-08", "Friday": "2027-01-08", "tues": "2027-01-12",
+             "thurs": "2027-01-07", "sat": "2027-01-09", "weds": "2027-01-13", "t": "2027-01-06"}
+    words = ["satellite", "friends", "monitor-team", "sunset", "fridays", "wedding", "x"]
+    out = subprocess.run(["node", "-e", script, json.dumps([*dates, *words])],
+                         capture_output=True, text=True, check=True).stdout
+    assert json.loads(out) == {**dates, **dict.fromkeys(words)}
+
+
+def test_an_undo_that_fails_can_be_tried_again():
+    """The entry was dropped before the request, so one failure lost the way
+    back to that task, and the next Ctrl+Z undid a different one."""
+    body = function("undoLast")
+    assert "catch (err)" in body and "toast(" in body
+    assert "state.undo.push(entry);" in body
+
+
+def test_an_edit_that_fails_gives_the_words_back():
+    assert "catch (err)" in function("sendPatch") and "reopenBox(id, box)" in function("sendPatch")
+    assert "input.value = typed;" in function("reopenBox")
+    for handler in ("onEditKey", "onDueKey"):
+        assert "typed:" in function(handler), f"{handler} does not say what was typed"
+
+
+def test_no_change_is_sent_without_handling_its_failure():
+    """Every request that changes something sits in a `try`, so none of them
+    can fail without the page saying so."""
+    for match in re.finditer(r"await api\([^;]*method:", APP_JS):
+        before = APP_JS[:match.start()].rstrip()
+        assert re.search(r"try \{(\s*[\w.= ]*)$", before), APP_JS[match.start():match.end()]

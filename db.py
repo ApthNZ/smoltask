@@ -223,16 +223,24 @@ def create_task(conn, title: str, due: str | None = None) -> dict:
 
 
 def update_task(conn, task_id: int, fields: dict) -> dict | None:
-    """Patch an open task. `fields` is built by the caller from an explicit
-    allowlist; nothing reaches the column list from a request body."""
+    """Patch an open task; None if it is not open, and nothing is changed.
+    `fields` is built by the caller from an explicit allowlist; nothing reaches
+    the column list from a request body.
+
+    The check is part of the UPDATE because the caller's own was made a moment
+    earlier, and the task may have been ticked in between."""
     allowed = {"title", "quadrant", "due"}
     sets = [f"{k} = ?" for k in fields if k in allowed]
     if not sets:
         return get_task(conn, task_id)
     params = [fields[k] for k in fields if k in allowed]
     params.append(task_id)
-    conn.execute(f"UPDATE task SET {', '.join(sets)} WHERE id = ?", params)
+    cur = conn.execute(
+        f"UPDATE task SET {', '.join(sets)} WHERE id = ? AND finished_at IS NULL", params
+    )
     conn.commit()
+    if cur.rowcount == 0:
+        return None
     return get_task(conn, task_id)
 
 
@@ -258,8 +266,11 @@ def restore(conn, task_id: int) -> dict | None:
 
 
 def mark_triaged(conn, task_id: int, day: str | None) -> dict | None:
-    """`None` clears the stamp, putting the task back in the queue."""
-    conn.execute("UPDATE task SET triaged_on = ? WHERE id = ?", (day, task_id))
+    """`None` clears the stamp, putting the task back in the queue. A task in
+    the archive is left as it is."""
+    conn.execute(
+        "UPDATE task SET triaged_on = ? WHERE id = ? AND finished_at IS NULL", (day, task_id)
+    )
     conn.commit()
     return get_task(conn, task_id)
 

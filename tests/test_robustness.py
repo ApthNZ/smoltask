@@ -212,3 +212,46 @@ def test_concurrent_captures_all_succeed_through_a_real_server(dbfile):
         assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 150
     finally:
         conn.close()
+
+
+def test_an_edit_that_loses_a_race_with_the_tick_changes_nothing(client, conn, monkeypatch):
+    """The task was open when the edit looked and archived when it wrote."""
+    task = add(client, "Email bob")
+    look = db.get_task
+
+    def ticked_just_after(connection, task_id):
+        found = look(connection, task_id)
+        monkeypatch.setattr(db, "get_task", look)
+        db.complete(conn, task_id)
+        return found
+
+    monkeypatch.setattr(db, "get_task", ticked_just_after)
+    response = client.patch(f"/api/tasks/{task['id']}", json={"title": "Email Alice"})
+    assert response.status_code == 400
+    assert "archive" in response.json()["detail"]
+    after = db.get_task(conn, task["id"])
+    assert after["title"] == "Email bob" and after["triaged_on"] is None
+
+
+def test_an_archived_task_is_not_stamped_as_looked_at(client, conn):
+    task = add(client, "Email bob")
+    client.post(f"/api/tasks/{task['id']}/complete")
+    assert client.post(f"/api/tasks/{task['id']}/triaged").status_code == 200
+    assert db.get_task(conn, task["id"])["triaged_on"] is None
+
+
+def test_every_field_is_bounded_before_it_is_cleaned(client):
+    """Cleaning reads every character: a 20 MB axis label took 21 seconds."""
+    long = "x" * 4001
+    labels = client.get("/api/settings").json()["labels"]
+    for key in ("columns", "rows"):
+        bad = {**labels, "matrix": {**labels["matrix"], key: [long, "b"]}}
+        assert client.put("/api/settings", json={"labels": bad}).status_code == 422
+    task = add(client, "Email bob")
+    assert client.post("/api/tasks", json={"title": "x", "due": long}).status_code == 422
+    assert client.patch(f"/api/tasks/{task['id']}", json={"due": long}).status_code == 422
+
+
+@pytest.mark.parametrize("due", ["2027-01-01\n", "\uff12\uff10\uff12\uff17-01-01"])
+def test_a_date_is_ten_plain_characters(client, due):
+    assert client.post("/api/tasks", json={"title": "x", "due": due}).status_code == 400

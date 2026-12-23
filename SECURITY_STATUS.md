@@ -24,7 +24,8 @@ browser treats the app as that page's own origin and lets it read everything.
 |---|---|---|
 | Requests naming a host not on the allowlist are refused with 400, on every route — the DNS-rebinding defence. `SMOLTASK_ALLOWED_HOSTS`, default `localhost,127.0.0.1,[::1]` | `guard.py` | `test_an_unknown_host_is_refused_everywhere`, `test_the_host_allowlist_comes_from_the_environment` |
 | Writes (anything but GET/HEAD/OPTIONS) that a browser marks as cross-site are refused with 403: `Sec-Fetch-Site` other than `same-origin`/`none`, or else an `Origin` that is not this host and port. Requests with neither header — curl, scripts — are allowed | `guard.py` | `test_a_cross_site_write_is_refused_and_changes_nothing`, `test_the_page_own_requests_still_work`, `test_scripts_without_browser_headers_still_work` |
-| `Content-Security-Policy` (`default-src 'self'`, `frame-ancestors 'none'`, no inline script or style attributes), `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer` on every response, refusals included | `guard.py` | `test_security_headers_are_on_every_response`, `test_styles_are_set_through_the_cssom_not_as_attributes` |
+| Reads that a browser marks as cross-site are refused too, except a link followed to the page itself: the answer cannot be read, but it can be timed, and enough of them keep the app busy | `guard.py` | `test_a_cross_site_read_is_refused_but_a_link_to_the_page_works` |
+| `Content-Security-Policy` (`default-src 'self'`, `frame-ancestors 'none'`, no inline script or style attributes), `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer` on every response, refusals and unexpected errors included — the guard is wrapped around the whole app, not added as middleware, which sits inside the framework's error page | `guard.py` | `test_security_headers_are_on_every_response`, `test_an_unexpected_error_carries_the_security_headers_too`, `test_styles_are_set_through_the_cssom_not_as_attributes` |
 | No `/docs`, `/redoc` or `/openapi.json` | `app.py` | `test_the_api_docs_are_not_served` |
 | Parameterised SQL everywhere; no string-built queries | `db.py` | `test_title_is_data_not_sql`, `test_search_is_data_not_sql` |
 | Archive `sort`/`dir`/`outcome` matched against an allowlist, never interpolated | `db.py:list_archive` | `test_archive_sort_is_allowlisted` |
@@ -35,6 +36,9 @@ browser treats the app as that page's own origin and lets it read everything.
 | Quadrants constrained to 1–4 at the API — as strict integers, so `true`, `"2"` and `1.0` are refused rather than coerced — *and* by a `CHECK` in the schema | `app.py`, `db.py` | `test_quadrants_are_bounded`, `test_a_quadrant_is_an_integer_not_something_that_converts_to_one` |
 | Static mount cannot escape its directory | `app.py` | `test_static_mount_does_not_escape` |
 | No database path or filesystem detail in any response | `app.py` | `test_no_route_exposes_the_database_path` |
+| Every text field is bounded before it is cleaned, axis labels and dates included, since cleaning reads each character | `app.py:MAX_SENT` | `test_every_field_is_bounded_before_it_is_cleaned` |
+| A refused body is not quoted back, so one that JSON cannot repeat (`NaN`, half a surrogate pair, thousands of nested lists) is a 422 and not a crash | `guard.py:invalid_request` | `test_a_body_json_cannot_repeat_is_a_refusal_not_a_crash` |
+| An archived task cannot be edited, even by an edit already under way when it was ticked: the check is part of the `UPDATE` | `db.py:update_task` | `test_an_edit_that_loses_a_race_with_the_tick_changes_nothing` |
 | Ids outside SQLite's 64-bit range are a miss, not a driver error | `db.py:is_possible_id` | `test_an_id_too_large_for_sqlite_is_a_miss_not_a_crash` |
 | No reachable input returns 5xx; schema invariants survive any operation order | repo-wide | `tests/test_robustness.py` |
 | Concurrent requests do not 500: a request's connection may cross threadpool workers, so it is opened with `check_same_thread=False` | `db.py:connect` | `test_concurrent_captures_all_succeed_through_a_real_server` |
@@ -56,6 +60,10 @@ browser treats the app as that page's own origin and lets it read everything.
 - **No request body cap beyond the fields' own.** Every field is bounded by
   pydantic before it is cleaned, so an oversized body is refused, but only once
   it has been read. There is no one on a loopback port to send one.
+- **Cross-site reads are only recognised where the browser says so.** Browsers
+  leave `Sec-Fetch-Site` off requests to a plain-http address that is not
+  localhost. There, another site can still make a browser send a read whose
+  answer it cannot see. Serving over HTTPS closes it.
 - **No audit trail.** Nothing is ever deleted, so the archive is the record —
   but there is no log of edits.
 - **SQLite, no migrations to speak of.** Schema changes are additive, guarded by

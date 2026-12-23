@@ -10,10 +10,12 @@ import os
 import re
 import unicodedata
 from datetime import date
+from typing import Annotated
 
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictInt
@@ -23,7 +25,13 @@ import guard
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+
+# Far more than any field keeps. Cleaning costs time for every character, so
+# what is sent is bounded before it is cleaned, and the real limit comes after.
+MAX_SENT = 4000
+MAX_SENT_DATE = 40
+ARCHIVED = "That task is in the archive. Restore it first."
 
 # --- plumbing ----------------------------------------------------------------
 
@@ -52,9 +60,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="smoltask", lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 
-# Host allowlist, cross-site write refusal and security headers. See guard.py;
-# SMOLTASK_ALLOWED_HOSTS is how a deployment reachable by another name says so.
-app.add_middleware(guard.Guard, hosts=guard.allowed_hosts("SMOLTASK_ALLOWED_HOSTS"))
+app.add_exception_handler(RequestValidationError, guard.invalid_request)
 
 
 def bad(message: str):
@@ -219,16 +225,16 @@ def read_archive(sort: str = "finished", dir: str = "desc", q: str = "",
 
 
 class TaskIn(BaseModel):
-    title: str = Field(max_length=4000)
-    due: str | None = None
+    title: str = Field(max_length=MAX_SENT)
+    due: str | None = Field(default=None, max_length=MAX_SENT_DATE)
 
 
 class TaskPatch(BaseModel):
-    title: str | None = Field(default=None, max_length=4000)
+    title: str | None = Field(default=None, max_length=MAX_SENT)
     # Strict: in pydantic's default lax mode `true` became 1, `"2"` became 2 and
     # `1.0` became 1 before validate_quadrant ever saw them.
     quadrant: StrictInt | None = None
-    due: str | None = None
+    due: str | None = Field(default=None, max_length=MAX_SENT_DATE)
 
 
 @app.post("/api/tasks", status_code=201)
@@ -244,7 +250,7 @@ def patch_task(task_id: int, payload: TaskPatch, conn=Depends(get_conn)):
     if task is None:
         missing()
     if task["finished_at"] is not None:
-        bad("That task is in the archive. Restore it first.")
+        bad(ARCHIVED)
 
     # Only the fields actually sent are touched, so a null `due` clears the date
     # while an absent `due` leaves it alone.
@@ -260,6 +266,8 @@ def patch_task(task_id: int, payload: TaskPatch, conn=Depends(get_conn)):
         bad("Nothing to change.")
 
     updated = db.update_task(conn, task_id, fields)
+    if updated is None:
+        bad(ARCHIVED)  # ticked in another tab since it was read, above
 
     # A deliberate change counts as having looked at the task, so triage does
     # not ask again the same day. The exception is a change that *creates* a
@@ -303,13 +311,16 @@ def mark_triaged(task_id: int, conn=Depends(get_conn)):
 
 
 class QuadrantLabelIn(BaseModel):
-    name: str = Field(max_length=4000)
-    definition: str = Field(default="", max_length=4000)
+    name: str = Field(max_length=MAX_SENT)
+    definition: str = Field(default="", max_length=MAX_SENT)
+
+
+AxisLabel = Annotated[str, Field(max_length=MAX_SENT)]
 
 
 class MatrixLabelsIn(BaseModel):
-    columns: list[str] = Field(min_length=2, max_length=2)
-    rows: list[str] = Field(min_length=2, max_length=2)
+    columns: list[AxisLabel] = Field(min_length=2, max_length=2)
+    rows: list[AxisLabel] = Field(min_length=2, max_length=2)
 
 
 class LabelsIn(BaseModel):
@@ -343,3 +354,8 @@ def index():
 
 
 app.mount("/static", StaticFiles(directory=os.path.join(HERE, "static")), name="static")
+
+# Host allowlist, cross-site refusal and security headers. Last, so that it is
+# around everything, the framework's own error page included. See guard.py;
+# SMOLTASK_ALLOWED_HOSTS is how a deployment reachable by another name says so.
+app = guard.Guard(app, hosts=guard.allowed_hosts("SMOLTASK_ALLOWED_HOSTS"))

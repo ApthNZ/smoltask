@@ -36,7 +36,7 @@ const COUNTER_FROM = 65;
 const UNDO_VISIBLE_MS = 12000;
 const DAY_CHECK_MS = 60000;
 
-const WEEKDAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -73,6 +73,7 @@ const state = {
   queue: [],
   qi: 0,
   undo: [],
+  undoCount: 0,
   // Lines that failed to save while the capture line already held the next
   // one. Kept in order; Enter on an empty capture line sends them again.
   unsent: [],
@@ -155,7 +156,7 @@ function formatDue(due, today) {
   if (delta === 0) return "today";
   if (delta === 1) return "tomorrow";
   const date = new Date(`${due}T00:00:00`);
-  if (delta > 1 && delta < 7) return WEEKDAYS[date.getDay()].replace(/^./, (c) => c.toUpperCase());
+  if (delta > 1 && delta < 7) return WEEKDAYS[date.getDay()].slice(0, 3).replace(/^./, (c) => c.toUpperCase());
   // The year only when it is not this one — otherwise a date twelve months out
   // reads exactly like one next month.
   const year = date.getFullYear() === Number(today.slice(0, 4)) ? "" : ` ${date.getFullYear()}`;
@@ -181,7 +182,9 @@ function parseDue(input, today) {
   if ("tomorrow".startsWith(text)) return shiftDays(today, 1);
   if (/^\+\d+$/.test(text)) return shiftDays(today, parseInt(text.slice(1), 10));
   if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
-  const weekday = WEEKDAYS.findIndex((d) => d.startsWith(text.slice(0, 3)));
+  // The start of the word and nothing after it: "sat" and "satur" are Saturday,
+  // "satellite" is not. "weds" is how people write it, though not how it starts.
+  const weekday = WEEKDAYS.findIndex((d) => d.startsWith(text === "weds" ? "wed" : text));
   if (weekday >= 0) {
     const current = new Date(`${today}T00:00:00`).getDay();
     return shiftDays(today, ((weekday - current + 7) % 7) || 7);
@@ -578,7 +581,12 @@ function archiveRow(task) {
     el("td", {}, el("button", {
       class: "restore",
       onclick: async () => {
-        await api(`/api/tasks/${task.id}/restore`, { method: "POST" });
+        try {
+          await api(`/api/tasks/${task.id}/restore`, { method: "POST" });
+        } catch (err) {
+          toast(`Not restored. ${err.message}`);
+          return;
+        }
         toast(`Restored "${task.title}"`, "ok");
         loadArchive();
       },
@@ -741,7 +749,21 @@ function checkForDayRollover() {
 async function undoLast() {
   const entry = state.undo.pop();
   if (!entry) { toast("Nothing to undo."); return; }
-  await api(`/api/tasks/${entry.id}/restore`, { method: "POST" });
+  try {
+    await api(`/api/tasks/${entry.id}/restore`, { method: "POST" });
+  } catch (err) {
+    // Still ticked, so still undoable. Taken off first and put back, rather
+    // than left on until it worked, so that pressing Ctrl+Z twice quickly
+    // undoes two things; sorted, because two that fail may come back in either
+    // order.
+    state.undo.push(entry);
+    state.undo.sort((a, b) => a.n - b.n);
+    state.barUntil = Date.now() + UNDO_VISIBLE_MS;
+    setTimeout(renderUndo, UNDO_VISIBLE_MS + 50);
+    renderUndo();
+    toast(`Not undone. ${err.message}`);
+    return;
+  }
   state.barUntil = state.undo.length ? Date.now() + UNDO_VISIBLE_MS : 0;
   state.focus = entry.id;
   await loadTasks();
@@ -798,7 +820,8 @@ async function completeTask(id) {
     toast(err.message);
     return;
   }
-  state.undo.push({ id, title: task.title });
+  state.undoCount += 1;
+  state.undo.push({ id, title: task.title, n: state.undoCount });
   state.barUntil = Date.now() + UNDO_VISIBLE_MS;
   setTimeout(renderUndo, UNDO_VISIBLE_MS + 50);
   if (state.triaging) {
@@ -819,14 +842,43 @@ async function completeTask(id) {
   await loadTasks();
 }
 
-async function patchTask(id, fields) {
-  await api(`/api/tasks/${id}`, { method: "PATCH", body: JSON.stringify(fields) });
-  await loadTasks();
+// `box` is the box the change was typed into, if it was typed: which one, and
+// the words. True once the change is saved.
+async function sendPatch(id, fields, box) {
+  try {
+    await api(`/api/tasks/${id}`, { method: "PATCH", body: JSON.stringify(fields) });
+    return true;
+  } catch (err) {
+    toast(box && box.typed ? `Not saved: "${box.typed}". ${err.message}` : `Not saved. ${err.message}`);
+    if (box) reopenBox(id, box);
+    return false;
+  }
+}
+
+// Not written, so the words go back in front of whoever typed them — unless
+// they have started on something else, which this must not take the cursor out
+// of. The toast has the words either way.
+function reopenBox(id, { which, attr, typed }) {
+  const capture = $("capture");
+  if (state.view !== "tasks" || state.editing !== null || state.dueFor !== null) return;
+  if (capture && capture.value) return;
+  const selector = `[${attr}="${id}"]`;
+  state[which] = id;
+  // Usually it is still on the page: nothing has been drawn since Enter.
+  if (!document.querySelector(selector)) render();
+  const input = document.querySelector(selector);
+  if (!input) { state[which] = null; return; }
+  input.value = typed;
+  focusInput(selector, { caretAtEnd: true });
+}
+
+async function patchTask(id, fields, box) {
+  if (await sendPatch(id, fields, box)) await loadTasks();
 }
 
 async function setQuadrant(id, quadrant) {
   if (id === null) return;
-  await api(`/api/tasks/${id}`, { method: "PATCH", body: JSON.stringify({ quadrant }) });
+  if (!await sendPatch(id, { quadrant })) return;
   if (state.triaging) { advance(); return; }
   await loadTasks();
 }
@@ -897,7 +949,12 @@ async function advance() {
 async function skipCurrent() {
   const task = queueTask();
   if (!task) return;
-  await api(`/api/tasks/${task.id}/triaged`, { method: "POST" });
+  try {
+    await api(`/api/tasks/${task.id}/triaged`, { method: "POST" });
+  } catch (err) {
+    toast(`Not skipped. ${err.message}`);
+    return;
+  }
   advance();
 }
 
@@ -982,7 +1039,8 @@ function onEditKey(event, task) {
     event.preventDefault();
     const value = event.target.value.trim();
     state.editing = null;
-    if (value && value !== task.title) patchTask(task.id, { title: value });
+    const box = { which: "editing", attr: "data-edit", typed: value };
+    if (value && value !== task.title) patchTask(task.id, { title: value }, box);
     else render();
   } else if (event.key === "Escape") {
     event.preventDefault();
@@ -998,10 +1056,11 @@ function onDueKey(event, task) {
     const due = parseDue(event.target.value, state.today);
     if (due === undefined) { toast("Try tod, tom, fri, +3, 2026-09-30, or - to clear."); return; }
     state.dueFor = null;
+    const box = { which: "dueFor", attr: "data-due", typed: event.target.value };
     if (state.triaging) {
-      api(`/api/tasks/${task.id}`, { method: "PATCH", body: JSON.stringify({ due }) }).then(advance);
+      sendPatch(task.id, { due }, box).then((saved) => { if (saved) advance(); });
     } else {
-      patchTask(task.id, { due });
+      patchTask(task.id, { due }, box);
     }
   } else if (event.key === "Escape") {
     event.preventDefault();
